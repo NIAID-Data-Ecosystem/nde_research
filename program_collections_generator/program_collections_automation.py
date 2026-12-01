@@ -32,6 +32,11 @@ logger = logging.getLogger(__name__)
 NIH_GRANT_RE = re.compile(r"^\d?(?:[A-Z][A-Z0-9]{2})?([A-Z]{2})\d{4,6}")
 # Contract numbers whose prefix names the awarding institute (both NIAID).
 CONTRACT_PREFIX_IC = {"HHSN272": "AI", "75N93": "AI"}
+# Off for now: the hub copies the whole object into every matching record, so
+# the grant lists add ~670 MB across ~17k records, and one PGS Catalog record
+# would pass MongoDB's 16 MB document limit. Settle where the program's grants
+# should live before turning this on (nde-discovery-api#49).
+INCLUDE_FUNDING = False
 
 
 class ProgramCollectionsGenerator:
@@ -437,7 +442,7 @@ class ProgramCollectionsGenerator:
         if same_as:
             metadata["sameAs"] = same_as[0] if len(same_as) == 1 else same_as
 
-        funding = self._build_funding(row)
+        funding = self._build_funding(row) if INCLUDE_FUNDING else []
         if funding:
             metadata["funding"] = funding
 

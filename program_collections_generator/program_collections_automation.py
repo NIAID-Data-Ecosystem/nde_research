@@ -10,6 +10,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -25,6 +26,12 @@ logging.basicConfig(
     format='%(asctime)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
+
+# NIH grant numbers: [application type][activity code]<IC code><serial>, e.g.
+# 1U19AI172713-01, U01AI111598 or AI068636. Some older serials are unpadded.
+NIH_GRANT_RE = re.compile(r"^\d?(?:[A-Z][A-Z0-9]{2})?([A-Z]{2})\d{4,6}")
+# Contract numbers whose prefix names the awarding institute (both NIAID).
+CONTRACT_PREFIX_IC = {"HHSN272": "AI", "75N93": "AI"}
 
 
 class ProgramCollectionsGenerator:
@@ -44,6 +51,10 @@ class ProgramCollectionsGenerator:
         self.prod_api = "https://api.data.niaid.nih.gov/v1/query"
         self.staging_metadata_api = "https://api-staging.data.niaid.nih.gov/v1/metadata"
         self.prod_metadata_api = "https://api.data.niaid.nih.gov/v1/metadata"
+
+        # IC code -> institute name, filled by load_config_files and used
+        # to name each grant's funder.
+        self.ic_names = {}
 
         # Find correction path
         self.correction_path = self._find_correction_path()
@@ -101,7 +112,13 @@ class ProgramCollectionsGenerator:
         try:
             df = pd.read_csv(self.data_path /
                              'NIH_IC_codes.tsv', delimiter='\t')
+            df.columns = [c.strip() for c in df.columns]
             ic_codes = [x.strip() for x in df['Code'].unique() if pd.notna(x)]
+            for code, name in zip(df['Code'], df['Full Name']):
+                if pd.notna(code) and pd.notna(name):
+                    # "... Sciences (NCATS)" -> "... Sciences"
+                    name = re.sub(r"\s*\([A-Z]+\)$", "", str(name).strip())
+                    self.ic_names[str(code).strip()] = name
         except FileNotFoundError:
             logger.warning("NIH_IC_codes.tsv not found")
 
@@ -229,6 +246,11 @@ class ProgramCollectionsGenerator:
             # Skip application type if present
             if remaining[0].isdigit() and not remaining[:2].isdigit():
                 remaining = remaining[2:] if remaining[1] in '-_ ' else remaining[1:]
+
+            # NIAID interagency agreements (AAI12052001) would otherwise
+            # parse as an NIAAA (AA) grant; read them as AI12052001.
+            if re.match(r"AAI\d", remaining):
+                remaining = remaining[1:]
 
             # Parse activity code
             for code in act_codes:
@@ -409,6 +431,16 @@ class ProgramCollectionsGenerator:
             "parentOrganization": parent_orgs
         }
 
+        # The program's own record in the portal (a DDE ResourceCatalog),
+        # when it has one.
+        same_as = self.parse_array_text(row.get('sameAs', ''))
+        if same_as:
+            metadata["sameAs"] = same_as[0] if len(same_as) == 1 else same_as
+
+        funding = self._build_funding(row)
+        if funding:
+            metadata["funding"] = funding
+
         output_data = {"sourceOrganization": [metadata]}
 
         # Include funding identifiers for real-time matching in the hub.
@@ -430,6 +462,43 @@ class ProgramCollectionsGenerator:
 
         with open(output_file, 'w') as f:
             json.dump(output_data, f, indent=4)
+
+    def _build_funding(self, row: pd.Series) -> List[Dict]:
+        """MonetaryGrant objects for the grants in the program's fundingIDList.
+
+        The identifier is the grant number as the sheet gives it. The funder
+        is named only when the number shows the institute: an NIH grant's IC
+        code, or a NIAID contract prefix.
+        """
+        funding = []
+        seen = set()
+        for grant_id in self.parse_array_text(row.get('fundingIDList', '')):
+            if grant_id in seen:
+                continue
+            seen.add(grant_id)
+            grant = {"@type": "MonetaryGrant", "identifier": grant_id}
+            funder = self._grant_funder(grant_id)
+            if funder:
+                grant["funder"] = funder
+            funding.append(grant)
+        return funding
+
+    def _grant_funder(self, grant_id: str):
+        """The awarding NIH institute as an Organization, or None if unknown."""
+        match = NIH_GRANT_RE.match(grant_id)
+        if match:
+            ic_code = match.group(1)
+        else:
+            ic_code = next((code for prefix, code in CONTRACT_PREFIX_IC.items()
+                            if grant_id.startswith(prefix)), None)
+        name = self.ic_names.get(ic_code)
+        if not name:
+            return None
+        return {
+            "@type": "Organization",
+            "name": name,
+            "parentOrganization": "National Institutes of Health",
+        }
 
     def _create_records_file(self, row: pd.Series, environment: str,
                              search_grants: List[str],
